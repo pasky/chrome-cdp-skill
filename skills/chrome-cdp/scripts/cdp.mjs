@@ -35,8 +35,24 @@ function sockPath(targetId) {
     : resolve(RUNTIME_DIR, `cdp-${targetId}.sock`);
 }
 
-function getWsUrl() {
+async function fetchWsUrlFromHttp(host, port) {
+  const url = `http://${host}:${port}/json/version`;
+  const resp = await fetch(url, { signal: AbortSignal.timeout(2000) });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const info = await resp.json();
+  if (info.webSocketDebuggerUrl) return info.webSocketDebuggerUrl;
+  throw new Error('No webSocketDebuggerUrl in /json/version response');
+}
+
+async function getWsUrl() {
   const home = homedir();
+  const host = process.env.CDP_HOST || '127.0.0.1';
+
+  // If CDP_PORT is set, connect directly via HTTP API — skip file discovery
+  if (process.env.CDP_PORT) {
+    return fetchWsUrlFromHttp(host, process.env.CDP_PORT);
+  }
+
   // macOS: ~/Library/Application Support/<name>/DevToolsActivePort
   const macBrowsers = [
     'Google/Chrome', 'Google/Chrome Beta', 'Google/Chrome for Testing',
@@ -80,11 +96,27 @@ function getWsUrl() {
     }) : []),
   ].filter(Boolean);
   const portFile = candidates.find(p => existsSync(p));
-  if (!portFile) throw new Error('No DevToolsActivePort found. Enable remote debugging at chrome://inspect/#remote-debugging');
-  const lines = readFileSync(portFile, 'utf8').trim().split('\n');
-  if (lines.length < 2 || !lines[0] || !lines[1]) throw new Error(`Invalid DevToolsActivePort file: ${portFile}`);
-  const host = process.env.CDP_HOST || '127.0.0.1';
-  return `ws://${host}:${lines[0]}${lines[1]}`;
+  if (portFile) {
+    const lines = readFileSync(portFile, 'utf8').trim().split('\n');
+    if (lines.length >= 2 && lines[0] && lines[1]) {
+      return `ws://${host}:${lines[0]}${lines[1]}`;
+    }
+  }
+
+  // Fallback: probe common remote-debugging ports via HTTP API
+  const probePorts = [9222, 9229, 9333];
+  for (const port of probePorts) {
+    try {
+      return await fetchWsUrlFromHttp(host, port);
+    } catch {}
+  }
+
+  throw new Error(
+    'No DevToolsActivePort found and no remote-debugging port responded.\n'
+    + 'Either enable remote debugging at chrome://inspect/#remote-debugging,\n'
+    + 'or start Chrome with --remote-debugging-port=9222,\n'
+    + 'or set CDP_PORT=9222 environment variable.'
+  );
 }
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -488,7 +520,7 @@ async function runDaemon(targetId) {
 
   const cdp = new CDP();
   try {
-    await cdp.connect(getWsUrl());
+    await cdp.connect(await getWsUrl());
   } catch (e) {
     process.stderr.write(`Daemon: cannot connect to Chrome: ${e.message}\n`);
     process.exit(1);
@@ -791,7 +823,7 @@ async function main() {
 
   if (cmd === 'list' || cmd === 'ls') {
     const cdp = new CDP();
-    await cdp.connect(getWsUrl());
+    await cdp.connect(await getWsUrl());
     const pages = await getPages(cdp);
     cdp.close();
     writeFileSync(PAGES_CACHE, JSON.stringify(pages), { mode: 0o600 });
@@ -804,7 +836,7 @@ async function main() {
   if (cmd === 'open') {
     const url = args[0] || 'about:blank';
     const cdp = new CDP();
-    await cdp.connect(getWsUrl());
+    await cdp.connect(await getWsUrl());
     const { targetId } = await cdp.send('Target.createTarget', { url });
     // Refresh cache; new tab may not appear in getTargets immediately, so add it manually
     const pages = await getPages(cdp);
