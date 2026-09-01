@@ -716,6 +716,15 @@ async function stopDaemons(targetPrefix) {
   }
 }
 
+function _removefromPagesCache(targetId) {
+  if (!existsSync(PAGES_CACHE)) return;
+  try {
+    const pages = JSON.parse(readFileSync(PAGES_CACHE, 'utf8'));
+    const filtered = pages.filter(p => p.targetId !== targetId);
+    writeFileSync(PAGES_CACHE, JSON.stringify(filtered), { mode: 0o600 });
+  } catch {}
+}
+
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -741,6 +750,8 @@ Usage: cdp <command> [args]
                                     e.g. evalraw <t> "DOM.getDocument" '{}'
   open  [url]                       Open a new tab (default: about:blank)
                                     Note: each new tab triggers a fresh "Allow debugging?" prompt
+  close <targetId>                  Close a tab by its full targetId (via Target.closeTarget)
+                                    Only accepts complete targetId — no prefix resolution
   stop  [target]                    Stop daemon(s)
 
 <target> is a unique targetId prefix from "cdp list". If a prefix is ambiguous,
@@ -813,8 +824,46 @@ async function main() {
     }
     cdp.close();
     writeFileSync(PAGES_CACHE, JSON.stringify(pages), { mode: 0o600 });
-    console.log(`Opened new tab: ${targetId.slice(0, 8)}  ${url}`);
+    console.log(`Opened new tab  targetId=${targetId}  url=${url}`);
     console.log('Note: this tab will need "Allow debugging?" approval on first access.');
+    return;
+  }
+
+  // Close a tab by full targetId
+  if (cmd === 'close') {
+    const targetId = args[0];
+    if (!targetId) {
+      console.error('Error: targetId required. Usage: cdp close <full-targetId>');
+      process.exit(1);
+    }
+    const cdp = new CDP();
+    await cdp.connect(await getWsUrl());
+    try {
+      await cdp.send('Target.closeTarget', { targetId });
+    } catch (e) {
+      // Target may already be gone — check if it still exists
+      const targets = await cdp.send('Target.getTargets');
+      const still_exists = targets.targetInfos?.some(t => t.targetId === targetId);
+      if (still_exists) {
+        cdp.close();
+        console.error(`Failed to close target ${targetId}: ${e.message}`);
+        process.exit(1);
+      }
+      // Target already gone — report as confirmed_absent
+      console.log(`confirmed_absent: ${targetId}`);
+      cdp.close();
+      const sp = sockPath(targetId);
+      if (!IS_WINDOWS) try { unlinkSync(sp); } catch {}
+      _removefromPagesCache(targetId);
+      process.exit(2);  // exit 2 = confirmed_absent (distinguishable from exit 1 = real error)
+      return;
+    }
+    cdp.close();
+    // Cleanup: unlink daemon socket, update pages cache
+    const sp = sockPath(targetId);
+    if (!IS_WINDOWS) try { unlinkSync(sp); } catch {}
+    _removefromPagesCache(targetId);
+    console.log(`Closed tab: ${targetId}`);
     return;
   }
 
