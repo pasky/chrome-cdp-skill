@@ -89,6 +89,13 @@ function getWsUrl() {
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
+async function readStdin() {
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf-8');
+}
 
 function resolvePrefix(prefix, candidates, noun = 'target', missingHint = '') {
   const upper = prefix.toUpperCase();
@@ -560,6 +567,29 @@ async function runDaemon(targetId) {
         case 'type': result = await typeStr(cdp, sessionId, args[0]); break;
         case 'loadall': result = await loadAllStr(cdp, sessionId, args[0], args[1] ? parseInt(args[1]) : 1500); break;
         case 'evalraw': result = await evalRawStr(cdp, sessionId, args[0], args[1]); break;
+        case 'cookies-get': {
+          await cdp.send('Network.enable', {}, sessionId);
+          const { cookies } = await cdp.send('Network.getCookies', {}, sessionId);
+          result = JSON.stringify(cookies);
+          break;
+        }
+        case 'cookies-set': {
+          const stdinData = args[0];
+          if (!stdinData) return { ok: false, error: 'No cookie data provided (pipe JSON via stdin)' };
+          let cookies;
+          try {
+            cookies = JSON.parse(stdinData);
+          } catch (e) {
+            return { ok: false, error: `Invalid JSON: ${e.message}` };
+          }
+          if (!Array.isArray(cookies)) {
+            return { ok: false, error: 'Input must be a JSON array of cookies' };
+          }
+          await cdp.send('Network.enable', {}, sessionId);
+          await cdp.send('Network.setCookies', { cookies }, sessionId);
+          result = `Set ${cookies.length} cookies`;
+          break;
+        }
         case 'stop': return { ok: true, result: '', stopAfter: true };
         default: return { ok: false, error: `Unknown command: ${cmd}` };
       }
@@ -739,6 +769,8 @@ Usage: cdp <command> [args]
                                     Optional interval in ms between clicks (default 1500)
   evalraw <target> <method> [json]  Send a raw CDP command; returns JSON result
                                     e.g. evalraw <t> "DOM.getDocument" '{}'
+  cookies-get <target>              Get all cookies from tab (JSON array to stdout)
+  cookies-set <target>              Set cookies on tab (reads JSON array from stdin)
   open  [url]                       Open a new tab (default: about:blank)
                                     Note: each new tab triggers a fresh "Allow debugging?" prompt
   stop  [target]                    Stop daemon(s)
@@ -770,13 +802,14 @@ DAEMON IPC (for advanced use / scripting)
     Response: {"id":<number>, "ok":true,  "result":"<string>"}
            or {"id":<number>, "ok":false, "error":"<message>"}
   Commands mirror the CLI: snap, eval, shot, html, nav, net, click, clickxy,
-  type, loadall, evalraw, stop. Use evalraw to send arbitrary CDP methods.
+  type, loadall, evalraw, cookies-get, cookies-set, stop. Use evalraw to send arbitrary CDP methods.
   The socket disappears after 20 min of inactivity or when the tab closes.
 `;
 
 const NEEDS_TARGET = new Set([
   'snap','snapshot','eval','shot','screenshot','html','nav','navigate',
   'net','network','click','clickxy','type','loadall','evalraw',
+  'cookies-get','cookies-set',
 ]);
 
 async function main() {
@@ -862,6 +895,10 @@ async function main() {
     // args: [method, ...jsonParts] — join json parts in case of spaces
     if (!cmdArgs[0]) { console.error('Error: CDP method required'); process.exit(1); }
     if (cmdArgs.length > 2) cmdArgs[1] = cmdArgs.slice(1).join(' ');
+  } else if (cmd === 'cookies-set') {
+    // Read stdin before sending to daemon
+    const stdinData = await readStdin();
+    cmdArgs[0] = stdinData;
   }
 
   if ((cmd === 'nav' || cmd === 'navigate') && !cmdArgs[0]) {
