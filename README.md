@@ -30,6 +30,28 @@ Navigate to `chrome://inspect/#remote-debugging` and toggle the switch. That's i
 
 The CLI auto-detects Chrome, Chromium, Brave, Edge, and Vivaldi on macOS, Linux, and Windows. If your browser stores `DevToolsActivePort` in a non-standard location, set the `CDP_PORT_FILE` environment variable to the full path.
 
+### Roar (macOS)
+
+[Roar](https://roarbrowser.app) writes no `DevToolsActivePort` and wants a token on the WebSocket URL. This builds a private port file from the session file Roar keeps. Run it again after Roar restarts.
+
+```bash
+export CDP_PORT_FILE="$HOME/.cache/cdp/roar-port"
+node -e '
+const fs = require("fs"), path = require("path"), os = require("os");
+const dir = path.join(os.homedir(), "Library/Application Support/Roar/agent-mcp");
+const newest = fs.readdirSync(dir).filter(f => f.endsWith(".cdp.json")).map(f => path.join(dir, f))
+  .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0];
+const { wsEndpoint, wsHeaders } = JSON.parse(fs.readFileSync(newest, "utf8"));
+const url = new URL(wsEndpoint), out = process.env.CDP_PORT_FILE;
+fs.mkdirSync(path.dirname(out), { recursive: true, mode: 0o700 });
+fs.rmSync(out, { force: true });
+fs.writeFileSync(out, `${url.port}\n${url.pathname}?roar_token=${JSON.parse(wsHeaders)["X-Roar-Token"]}\n`, { mode: 0o600 });
+'
+scripts/cdp.mjs list
+```
+
+The port file holds the token, so treat it like a password.
+
 ## Usage
 
 ```bash
